@@ -342,6 +342,38 @@ export function ReceiptModal({
     hour12: true
   });
 
+  // Resolve picker / packer name from Leaderboard / current session
+  const genericPackerNames = new Set([
+    'ព្រីនវិក្កយបត្រ',
+    'shop agent web',
+    'pos wi-fi/lan',
+    'pos bluetooth',
+    'directprint',
+    'counter',
+    'បុគ្គលិក',
+    'មិនទាន់កំណត់'
+  ]);
+  const resolvePicker = () => {
+    if (myPackerName && !genericPackerNames.has(myPackerName.trim().toLowerCase())) {
+      return myPackerName.trim();
+    }
+    if (invoice.staged_by && !genericPackerNames.has(invoice.staged_by.trim().toLowerCase())) {
+      return invoice.staged_by.trim();
+    }
+    const invPacker = (invoice as any).packer_name || (invoice as any).dispatched_by;
+    if (invPacker && !genericPackerNames.has(String(invPacker).trim().toLowerCase())) {
+      return String(invPacker).trim();
+    }
+    if (typeof window !== 'undefined') {
+      const stored = (localStorage.getItem('packerName') || '').trim();
+      if (stored && !genericPackerNames.has(stored.toLowerCase())) {
+        return stored;
+      }
+    }
+    return (myPackerName || invoice.staged_by || 'បុគ្គលិក').trim();
+  };
+  const displayPicker = resolvePicker();
+
   // Non-blocking background VIP Messenger invoice delivery when staff actually prints
   const triggerAutoVipSend = () => {
     if (!invoice) return;
@@ -410,13 +442,14 @@ export function ReceiptModal({
         return;
       }
       invoice.packing_stage = 'STAGED'; // Instant optimistic update
+      invoice.staged_by = displayPicker;
       try {
         await fetch('/api/stage_pack', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             invoice_id: invoice.invoice_id,
-            packer_name: myPackerName || source
+            packer_name: displayPicker
           }),
           keepalive: true
         });
@@ -452,7 +485,8 @@ export function ReceiptModal({
         canvas = renderInvoiceTo576Canvas(invoice, {
           rielRate: 4100,
           showKHQR: false,
-          khqrCurrency
+          khqrCurrency,
+          pickerName: displayPicker
         });
       } catch {
         canvas = await html2canvas(targetEl, {
@@ -545,7 +579,8 @@ export function ReceiptModal({
         canvas = renderInvoiceTo576Canvas(invoice, {
           rielRate: 4100,
           showKHQR: false,
-          khqrCurrency
+          khqrCurrency,
+          pickerName: displayPicker
         });
       } catch {
         canvas = await html2canvas(targetEl, {
@@ -568,7 +603,7 @@ export function ReceiptModal({
           printer_ip: lanPrinterIp.trim(),
           printer_port: lanPrinterPort || 9100,
           escpos_base64: b64,
-          packer_name: myPackerName
+          packer_name: displayPicker
         })
       });
 
@@ -654,7 +689,8 @@ export function ReceiptModal({
         canvas = renderInvoiceTo576Canvas(invoice, {
           rielRate: 4100,
           showKHQR: false, // Excluded from POS receipt print to save paper
-          khqrCurrency
+          khqrCurrency,
+          pickerName: displayPicker
         });
       } catch (e) {
         // Fallback to html2canvas if direct rendering fails
@@ -684,7 +720,8 @@ export function ReceiptModal({
             body: JSON.stringify({
               basket_no: invoice.basket_no || invoice.invoice_id,
               customer_name: invoice.facebook_name || '',
-              escpos_base64: base64EscPos
+              escpos_base64: base64EscPos,
+              packer_name: displayPicker
             }),
             signal: AbortSignal.timeout(350)
           });
@@ -715,7 +752,7 @@ export function ReceiptModal({
           basket_no: invoice.basket_no || invoice.invoice_id,
           customer_name: invoice.facebook_name || '',
           escpos_base64: base64EscPos,
-          packer_name: myPackerName || 'Shop Agent Web'
+          packer_name: displayPicker
         })
       });
 
@@ -779,6 +816,7 @@ export function ReceiptModal({
     text += `================================\n`;
     text += `វិក្កយបត្រ : #${invoice.basket_no || invoice.invoice_id}\n`;
     text += `កាលបរិច្ឆេទ : ${dateStr} ${timeStr}\n`;
+    text += `អ្នករើស (Picker) : ${displayPicker}\n`;
     text += `--------------------------------\n`;
     text += `អតិថិជន : ${invoice.facebook_name}\n`;
     if (phoneText) text += `ទូរស័ព្ទ  : ${phoneText}\n`;
@@ -919,6 +957,10 @@ export function ReceiptModal({
                 <span>កាលបរិច្ឆេទ ៖</span>
                 <span className="font-mono">{dateStr} {timeStr}</span>
               </div>
+              <div className="text-sm font-bold text-black flex items-center gap-1.5 mt-0.5">
+                <span>អ្នករើស (Picker) ៖</span>
+                <strong className="font-black text-black text-base">{displayPicker}</strong>
+              </div>
             </div>
 
             {/* 3. Customer Info */}
@@ -1043,6 +1085,9 @@ export function ReceiptModal({
                 </div>
                 <div className="text-[10px] font-black font-mono text-black mt-1">
                   📱 ស្កេនមើលទំនិញ • Order #{invoice.basket_no || invoice.invoice_id}
+                </div>
+                <div className="text-[11px] font-black text-black mt-1">
+                  👤 អ្នករៀបចំ (Picker) ៖ <span className="font-black underline">{displayPicker}</span>
                 </div>
               </div>
 
@@ -1253,6 +1298,10 @@ export function ReceiptModal({
                 <span>កាលបរិច្ឆេទ ៖</span>
                 <span style={{ fontFamily: 'monospace', fontWeight: 800 }}>{dateStr} {timeStr}</span>
               </div>
+              <div style={{ fontSize: '24px', fontWeight: 800, marginTop: '6px', color: '#000000', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span>អ្នករើស (Picker) ៖</span>
+                <strong style={{ fontSize: '28px', fontWeight: 900 }}>{displayPicker}</strong>
+              </div>
             </div>
 
             {/* Customer Row */}
@@ -1369,6 +1418,9 @@ export function ReceiptModal({
                 </div>
                 <div style={{ fontSize: '18px', fontWeight: 900, fontFamily: 'monospace', color: '#000000', marginTop: '4px' }}>
                   📱 ស្កេនមើលទំនិញ • Order #{invoice.basket_no || invoice.invoice_id}
+                </div>
+                <div style={{ fontSize: '20px', fontWeight: 900, color: '#000000', marginTop: '4px' }}>
+                  👤 អ្នករៀបចំ (Picker) ៖ <strong>{displayPicker}</strong>
                 </div>
               </div>
 

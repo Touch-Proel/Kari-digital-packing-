@@ -31,12 +31,17 @@ export interface InvoiceData {
   shipping_fee?: number;
   discount?: number;
   grand_total?: number;
+  staged_by?: string;
+  packer_name?: string;
+  picker_name?: string;
 }
 
 export interface RenderCanvasOptions {
   rielRate?: number;
   showKHQR?: boolean;
   khqrCurrency?: 'USD' | 'KHR';
+  pickerName?: string;
+  packerName?: string;
 }
 
 /**
@@ -140,6 +145,9 @@ export function renderInvoiceTo576Canvas(
   const fontKhmer = "'Battambang', 'Kantumruy Pro', 'Khmer OS Siemreap', system-ui, sans-serif";
   const fontMono = "'Courier New', Courier, monospace";
 
+  const rawPicker = options.pickerName || options.packerName || invoice.picker_name || invoice.packer_name || invoice.staged_by;
+  const picker = (rawPicker || '').trim() || 'បុគ្គលិក';
+
   // Standard 80mm raster parameters
   const width = 576;
   const safeLeft = 24;
@@ -169,14 +177,14 @@ export function renderInvoiceTo576Canvas(
     });
   }
 
-  // Calculate dynamic canvas height
-  const headerHeight = 430 + (addressLines.length > 1 ? (addressLines.length - 1) * 30 : 0);
+  // Calculate dynamic canvas height (includes picker name row)
+  const headerHeight = 468 + (addressLines.length > 1 ? (addressLines.length - 1) * 30 : 0);
   const itemsHeight = items.reduce((acc, _, idx) => {
     const noteLines = itemNoteLinesMap.get(idx) || [];
     const noteExtra = noteLines.length > 0 ? noteLines.length * 28 + 6 : 0;
     return acc + 60 + noteExtra;
   }, 0);
-  const singleQrHeight = 145; // Side-by-side single compact QR (Customer photos & Fast Check)
+  const singleQrHeight = 160; // Side-by-side single compact QR (Customer photos & Fast Check)
   const khqrHeight = showKHQR ? 370 : 0;
   const footerHeight = 310 + khqrHeight + singleQrHeight;
   const totalHeight = headerHeight + itemsHeight + footerHeight;
@@ -254,6 +262,13 @@ export function renderInvoiceTo576Canvas(
   ctx.font = `800 23px ${fontKhmer}`;
   ctx.fillText(`កាលបរិច្ឆេទ ៖ ${dateStr} ${timeStr}`, safeLeft, y);
   y += 34;
+
+  // Picker / Packer Name from Leaderboard
+  ctx.font = `800 23px ${fontKhmer}`;
+  ctx.fillText('អ្នករើស (Picker) ៖ ', safeLeft, y);
+  ctx.font = `900 26px ${fontKhmer}`;
+  ctx.fillText(picker, safeLeft + 195, y - 2);
+  y += 36;
 
   drawLine(y, 3);
   y += 16;
@@ -418,13 +433,16 @@ export function renderInvoiceTo576Canvas(
   // Draw Footer text on the Left
   ctx.textAlign = 'left';
   ctx.font = `900 24px ${fontKhmer}`;
-  ctx.fillText('អរគុណចំពោះការគាំទ្រ KARI ARNETT!', safeLeft, y + 6);
+  ctx.fillText('អរគុណចំពោះការគាំទ្រ KARI ARNETT!', safeLeft, y + 4);
 
   ctx.font = `800 20px ${fontKhmer}`;
-  ctx.fillText('ទំនិញទិញហើយមិនអាចប្តូរវិញបានទេ', safeLeft, y + 38);
+  ctx.fillText('ទំនិញទិញហើយមិនអាចប្តូរវិញបានទេ', safeLeft, y + 32);
 
   ctx.font = `900 18px ${fontMono}`;
-  ctx.fillText(`📱 ស្កេនមើលទំនិញ • Order #${invoice.basket_no || invoice.invoice_id}`, safeLeft, y + 68);
+  ctx.fillText(`📱 ស្កេនមើលទំនិញ • Order #${invoice.basket_no || invoice.invoice_id}`, safeLeft, y + 58);
+
+  ctx.font = `900 21px ${fontKhmer}`;
+  ctx.fillText(`👤 អ្នករៀបចំ (Picker) ៖ ${picker}`, safeLeft, y + 84);
 
   // Draw Compact Single QR on the Right
   drawKHQRToCanvas(ctx, customerUrl, qrX, y, qrSize);

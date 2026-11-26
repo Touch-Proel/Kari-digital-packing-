@@ -4029,10 +4029,16 @@ router.get('/print_slip/:invoice_id', (req: Request, res: Response) => {
 
   recalculateInvoice(invoice);
 
+  const rawPicker = (req.query.packer as string) || (req.query.packer_name as string) || invoice.staged_by || (invoice as any).dispatched_by || (invoice as any).packer_name || '';
+  const genericSet = new Set(['ព្រីនវិក្កយបត្រ', 'shop agent web', 'pos wi-fi/lan', 'pos bluetooth', 'directprint', 'counter', 'បុគ្គលិក', 'មិនទាន់កំណត់', '']);
+  const pickerName = (rawPicker && !genericSet.has(rawPicker.trim().toLowerCase()))
+    ? rawPicker.trim()
+    : (invoice.staged_by && !genericSet.has(invoice.staged_by.trim().toLowerCase()) ? invoice.staged_by.trim() : 'បុគ្គលិក');
+
   // Automatically advance to STAGED (Tab 2: រង់ចាំលុយ) when print slip is generated/printed
   if (invoice.packing_stage === 'UNPICKED' || !invoice.packing_stage) {
     invoice.packing_stage = 'STAGED';
-    invoice.staged_by = 'ព្រីនវិក្កយបត្រ';
+    invoice.staged_by = pickerName !== 'បុគ្គលិក' ? pickerName : (req.query.packer as string || 'ព្រីនវិក្កយបត្រ');
     invoice.staged_at = new Date().toISOString();
     stampInvoiceWorkflowUpdate(invoice);
     bumpDataRevision();
@@ -4088,7 +4094,7 @@ router.get('/print_slip/:invoice_id', (req: Request, res: Response) => {
     ...invoice.items.map(it => `[${it.product_code}] x${it.quantity} = $${(it.price * it.quantity).toFixed(2)}`),
     `--------------------------------`,
     `សរុប: $${invoice.total_amount.toFixed(2)} (${rielTotal} ៛)`,
-    `អ្នកវេចខ្ចប់: ${invoice.staged_by || 'Counter'}`
+    `អ្នករើស (Picker): ${pickerName}`
   ].join('\n');
   const plainReceiptBase64 = Buffer.from(plainReceiptLines, 'utf8').toString('base64');
 
@@ -4365,6 +4371,7 @@ router.get('/print_slip/:invoice_id', (req: Request, res: Response) => {
             <div class="datetime-tag">
               <div>${dateStr}</div>
               <div>${timeStr}</div>
+              <div style="margin-top: 3px; font-size: 13.5px; font-weight: 900;">👤 អ្នករើស ៖ <strong>${pickerName}</strong></div>
             </div>
           </div>
 
@@ -4431,6 +4438,7 @@ router.get('/print_slip/:invoice_id', (req: Request, res: Response) => {
           <div class="footer-note" style="line-height: 1.35;">
             <div>អរគុណចំពោះការគាំទ្រ KARI ARNETT!</div>
             <div style="font-size: 13px; font-weight: 800;">ទំនិញទិញហើយមិនអាចប្តូរវិញបានទេ</div>
+            <div style="font-size: 13.5px; font-weight: 900; margin-top: 3px;">👤 អ្នករៀបចំ (Picker) ៖ <strong>${pickerName}</strong></div>
           </div>
 
           <!-- 7. Cut Marker -->
