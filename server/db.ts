@@ -11,7 +11,7 @@ import type {
   AppSettings,
   FacebookPage
 } from './types.ts';
-import { persistToSqlite, loadFromSqlite } from './sqlite.ts';
+import { persistToSqlite, loadFromSqlite, restoreFromSqliteBuffer } from './sqlite.ts';
 import { detectDeliveryZone, extractCleanAddressFromComment, isPureContactOrInquiryComment, isQuestionOrLiveChatter } from './locationHelper.ts';
 import { extractPhoneNumber, extractCodeQtyPairsFromComment, extractSizeAndColorNotes } from '../src/utils/commentParser.ts';
 
@@ -264,6 +264,106 @@ export function bumpDataRevision(persist = true): number {
 
 export function getDataRevision(): number {
   return dataRevision;
+}
+
+export async function restoreSqliteBackupBuffer(buffer: Buffer): Promise<{
+  activeLiveId: string;
+  revision: number;
+  counts: {
+    invoices: number;
+    products: number;
+    customers: number;
+    packerLogs: number;
+  };
+}> {
+  const parsed = await restoreFromSqliteBuffer(buffer);
+
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (sqliteTimer) {
+    clearTimeout(sqliteTimer);
+    sqliteTimer = null;
+  }
+  pendingSave = false;
+  activeInvoiceLocks.clear();
+
+  invoices.length = 0;
+  if (Array.isArray(parsed.invoices)) {
+    invoices.push(...parsed.invoices);
+  }
+
+  products.length = 0;
+  if (Array.isArray(parsed.products)) {
+    products.push(...parsed.products);
+  }
+
+  customers.length = 0;
+  if (Array.isArray(parsed.customers)) {
+    customers.push(...parsed.customers);
+  }
+
+  packerLogs.length = 0;
+  if (Array.isArray(parsed.packerLogs)) {
+    packerLogs.push(...parsed.packerLogs);
+  }
+
+  rawComments.length = 0;
+  if (Array.isArray(parsed.rawComments)) {
+    rawComments.push(...parsed.rawComments);
+  }
+
+  messengerSlips.length = 0;
+  if (Array.isArray(parsed.messengerSlips)) {
+    messengerSlips.push(...parsed.messengerSlips);
+  }
+
+  // Keep messenger_slips_backup.json synchronized so executeDiskSave never resurrects old slips
+  try {
+    const backupSlipsPath = path.join(process.cwd(), 'server', 'messenger_slips_backup.json');
+    fs.writeFileSync(backupSlipsPath, JSON.stringify(messengerSlips, null, 2), 'utf8');
+  } catch {}
+
+  if (parsed.settings && typeof parsed.settings === 'object') {
+    const prevPin = settings.admin_pin;
+    Object.assign(settings, parsed.settings);
+    if (!settings.admin_pin) {
+      settings.admin_pin = prevPin || '1688';
+    }
+  }
+
+  if (parsed.activeLiveId) {
+    activeLiveId = parsed.activeLiveId;
+  } else if (invoices.length > 0 && invoices[invoices.length - 1]?.live_id) {
+    activeLiveId = invoices[invoices.length - 1].live_id;
+  }
+
+  if (parsed.activeFacebookPage) {
+    activeFacebookPage = parsed.activeFacebookPage;
+  }
+  if (Array.isArray(parsed.connectedFacebookPages)) {
+    connectedFacebookPages.length = 0;
+    connectedFacebookPages.push(...parsed.connectedFacebookPages);
+  }
+  if (parsed.fbUserAccessToken !== undefined) {
+    facebookUserAccessToken = parsed.fbUserAccessToken;
+  }
+
+  isDatabaseLoaded = true;
+  bumpDataRevision(false);
+  await executeDiskSave(true);
+
+  return {
+    activeLiveId,
+    revision: dataRevision,
+    counts: {
+      invoices: invoices.length,
+      products: products.length,
+      customers: customers.length,
+      packerLogs: packerLogs.length
+    }
+  };
 }
 
 // Global active live session ID

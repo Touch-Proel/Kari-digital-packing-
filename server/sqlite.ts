@@ -603,10 +603,7 @@ export async function persistToSqlite(data: {
   }
 }
 
-/**
- * Loads all data from SQLite pos.db if available.
- */
-export async function loadFromSqlite(): Promise<{
+export interface ParsedSqliteData {
   activeLiveId?: string;
   settings?: Partial<AppSettings>;
   products?: Product[];
@@ -618,15 +615,10 @@ export async function loadFromSqlite(): Promise<{
   fbUserAccessToken?: string;
   rawComments?: any[];
   messengerSlips?: any[];
-} | null> {
-  if (!fs.existsSync(SQLITE_DB_PATH)) {
-    return null;
-  }
+}
 
-  try {
-    const db = await getSqliteDb();
-
-    const result: any = {};
+function extractDataFromSqliteDb(db: Database): ParsedSqliteData {
+  const result: ParsedSqliteData = {};
 
     // 1. Settings
     const settingsRows = db.exec('SELECT key, value FROM app_settings;');
@@ -825,10 +817,94 @@ export async function loadFromSqlite(): Promise<{
       }
     } catch {}
 
-    return result;
+  return result;
+}
+
+/**
+ * Loads all data from SQLite pos.db if available.
+ */
+export async function loadFromSqlite(): Promise<ParsedSqliteData | null> {
+  if (!fs.existsSync(SQLITE_DB_PATH)) {
+    return null;
+  }
+
+  try {
+    const db = await getSqliteDb();
+    return extractDataFromSqliteDb(db);
   } catch (err) {
     console.error('[SQLite] Error reading from pos.db:', err);
     return null;
+  }
+}
+
+const SQLITE_MAGIC_HEADER = 'SQLite format 3\0';
+const MAX_RESTORE_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Validates an uploaded SQLite .db binary, migrates schema safely, replaces live pos.db,
+ * and returns parsed entities for atomic in-memory & JSON ledger synchronization.
+ */
+export async function restoreFromSqliteBuffer(buffer: Buffer): Promise<ParsedSqliteData> {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 100) {
+    throw new Error('ឯកសារ .db តូចពេក ឬទទេ (Invalid SQLite file)');
+  }
+  if (buffer.length > MAX_RESTORE_BYTES) {
+    throw new Error('ឯកសារ .db មានទំហំធំពេក (អតិបរមា 25MB)');
+  }
+
+  const header = buffer.subarray(0, 16).toString('utf8');
+  if (header !== SQLITE_MAGIC_HEADER) {
+    throw new Error('ឯកសារនេះមិនមែនជា SQLite 3 database (.db) ត្រឹមត្រូវទេ');
+  }
+
+  if (!SQL) {
+    SQL = await initSqlJs();
+  }
+
+  let tempDb: Database | null = null;
+  try {
+    tempDb = new SQL.Database(new Uint8Array(buffer));
+    const tablesRes = tempDb.exec("SELECT name FROM sqlite_master WHERE type='table';");
+    const tableNames = new Set(
+      (tablesRes[0]?.values || []).map((r: any) => String(r[0]).toLowerCase())
+    );
+    const hasCoreTable = ['invoices', 'products', 'customers', 'app_settings'].some(t => tableNames.has(t));
+    if (!hasCoreTable) {
+      throw new Error('ឯកសារ .db នេះមិនមែនជា Database របស់ប្រព័ន្ធ POS នេះទេ');
+    }
+
+    initTables(tempDb);
+    const parsed = extractDataFromSqliteDb(tempDb);
+
+    // Wait briefly if a background persist is finishing and cancel any queued stale persist
+    pendingPersistData = null;
+    const waitStart = Date.now();
+    while (isPersisting && Date.now() - waitStart < 5000) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    pendingPersistData = null;
+
+    const exported = Buffer.from(tempDb.export());
+    await fs.promises.writeFile(SQLITE_DB_PATH, exported);
+
+    const prevDb = dbInstance;
+    dbInstance = tempDb;
+    tempDb = null;
+    if (prevDb) {
+      try {
+        prevDb.close();
+      } catch {}
+    }
+
+    console.log(`[SQLite Restore] Restored pos.db (${exported.length} bytes): ${parsed.invoices?.length || 0} invoices, ${parsed.products?.length || 0} products`);
+    return parsed;
+  } catch (err) {
+    if (tempDb) {
+      try {
+        tempDb.close();
+      } catch {}
+    }
+    throw err;
   }
 }
 

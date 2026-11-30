@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import net from 'net';
 import https from 'https';
+import crypto from 'crypto';
 import {
   invoices,
   products,
@@ -20,7 +21,8 @@ import {
   saveDatabaseToDisk,
   activeFacebookPage,
   syncAllActiveInvoicesWithStock,
-  stampInvoiceWorkflowUpdate
+  stampInvoiceWorkflowUpdate,
+  restoreSqliteBackupBuffer
 } from './db.ts';
 import { getSqliteDatabaseBuffer, persistToSqlite } from './sqlite.ts';
 import { parseAndAllocateComment, convertKhmerDigitsToArabic, CLOTHING_SIZES_SET, NON_PRODUCT_CODES, extractCodeQtyPairsFromComment, findBestMatchingCommentForCode } from './parser.ts';
@@ -49,6 +51,13 @@ import {
 import { aiSmartAuditFullBasket } from './aiSmartParser.ts';
 
 const router = Router();
+const SERVER_BOOT_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+function normalizeLiveSessionId(id?: string | null): string {
+  const s = String(id || '').trim();
+  if (!s) return '';
+  return s.includes('_') && !s.startsWith('LIVE_') ? s.split('_').pop() || s : s;
+}
 
 // ==========================================
 // ⚡ SERVER-SENT EVENTS (SSE) REAL-TIME HUB
@@ -468,98 +477,112 @@ function getMergeLookupMaps(rev: number) {
 
 // GET /api/invoices
 router.get('/invoices', (req: Request, res: Response) => {
-  const liveId = (req.query.live_id as string) || activeLiveId;
-  const clientRev = req.query.rev ? parseInt(req.query.rev as string, 10) : 0;
-  const currentRev = getDataRevision();
+  try {
+    const liveId = ((req.query.live_id as string) || activeLiveId || '').trim();
+    const clientRev = req.query.rev ? parseInt(req.query.rev as string, 10) : 0;
+    const clientBootId = typeof req.query.boot_id === 'string' ? req.query.boot_id.trim() : '';
+    const currentRev = getDataRevision();
 
-  if (clientRev > 0 && clientRev === currentRev) {
-    return res.json({ changed: false });
-  }
-
-  cleanExpiredLocks();
-
-  // Filter invoices for requested live
-  let filtered = invoices;
-  if (liveId && liveId.trim() !== '') {
-    filtered = invoices.filter(inv => inv.live_id === liveId);
-  }
-
-  // Memoized cross-live merge lookup maps (O(1) cached across requests unless revision bumped)
-  const { userMap, nameMap, phoneMap } = getMergeLookupMaps(currentRev);
-
-  // Calculate live lock state and find cross-live merge candidates with O(1) hash lookups
-  const result = filtered.map(inv => {
-    const lock = activeInvoiceLocks.get(inv.invoice_id);
-    const isLocked = !!lock;
-
-    // Find cross-live merge candidates
-    let mergeCandidates: Array<{
-      invoice_id: number;
-      basket_no: number | string;
-      live_id: string;
-      total_amount: number;
-      items_count: number;
-      created_at: string;
-      status: string;
-      staged_by?: string;
-    }> = [];
-
-    if (inv.status !== 'Dispatched' && inv.status !== 'Cancelled' && !(inv as any).is_merged) {
-      const uId = inv.facebook_user_id;
-      const fName = (inv.facebook_name || '').trim().toLowerCase();
-      const pNum = (inv.phone_number || '').replace(/[^0-9]/g, '');
-
-      const candidateMap = new Map<number, Invoice>();
-
-      // 1. Match by Facebook User ID
-      if (uId && uId !== 'FB_USER_ID_STREAM' && uId !== 'FB_MANUAL_USER') {
-        const matched = userMap.get(uId) || [];
-        for (const m of matched) {
-          if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
-        }
-      }
-
-      // 2. Match by Facebook Name
-      if (fName) {
-        const matched = nameMap.get(fName) || [];
-        for (const m of matched) {
-          if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
-        }
-      }
-
-      // 3. Match by Phone
-      if (pNum && pNum.length >= 8) {
-        const matched = phoneMap.get(pNum) || [];
-        for (const m of matched) {
-          if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
-        }
-      }
-
-      mergeCandidates = Array.from(candidateMap.values()).map(other => ({
-        invoice_id: other.invoice_id,
-        basket_no: other.basket_no || other.invoice_id,
-        live_id: other.live_id,
-        total_amount: other.total_amount,
-        items_count: other.items.reduce((s, it) => s + (it.quantity || 1), 0),
-        created_at: other.created_at,
-        status: other.status,
-        staged_by: other.staged_by
-      }));
+    const bootMatches = !clientBootId || clientBootId === SERVER_BOOT_ID;
+    if (bootMatches && clientRev > 0 && clientRev === currentRev) {
+      return res.json({ changed: false, revision: currentRev, boot_id: SERVER_BOOT_ID });
     }
 
-    return {
-      ...inv,
-      is_locked: isLocked,
-      locked_by: lock?.packer_name || null,
-      merge_candidates: mergeCandidates
-    };
-  });
+    cleanExpiredLocks();
 
-  return res.json({
-    changed: true,
-    revision: currentRev,
-    data: result
-  });
+    // Filter invoices for requested live (supporting both exact and normalized pageId_videoId formats)
+    let filtered = invoices;
+    if (liveId !== '' && liveId !== 'ALL') {
+      const normalizedQueryLive = normalizeLiveSessionId(liveId);
+      filtered = invoices.filter(
+        inv => inv.live_id === liveId || normalizeLiveSessionId(inv.live_id) === normalizedQueryLive
+      );
+    }
+
+    // Memoized cross-live merge lookup maps (O(1) cached across requests unless revision bumped)
+    const { userMap, nameMap, phoneMap } = getMergeLookupMaps(currentRev);
+
+    // Calculate live lock state and find cross-live merge candidates with O(1) hash lookups
+    const result = filtered.map(inv => {
+      const lock = activeInvoiceLocks.get(inv.invoice_id);
+      const isLocked = !!lock;
+
+      // Find cross-live merge candidates
+      let mergeCandidates: Array<{
+        invoice_id: number;
+        basket_no: number | string;
+        live_id: string;
+        total_amount: number;
+        items_count: number;
+        created_at: string;
+        status: string;
+        staged_by?: string;
+      }> = [];
+
+      if (inv.status !== 'Dispatched' && inv.status !== 'Cancelled' && !(inv as any).is_merged) {
+        const uId = inv.facebook_user_id;
+        const fName = (inv.facebook_name || '').trim().toLowerCase();
+        const pNum = (inv.phone_number || '').replace(/[^0-9]/g, '');
+
+        const candidateMap = new Map<number, Invoice>();
+
+        // 1. Match by Facebook User ID
+        if (uId && uId !== 'FB_USER_ID_STREAM' && uId !== 'FB_MANUAL_USER') {
+          const matched = userMap.get(uId) || [];
+          for (const m of matched) {
+            if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
+          }
+        }
+
+        // 2. Match by Facebook Name
+        if (fName) {
+          const matched = nameMap.get(fName) || [];
+          for (const m of matched) {
+            if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
+          }
+        }
+
+        // 3. Match by Phone
+        if (pNum && pNum.length >= 8) {
+          const matched = phoneMap.get(pNum) || [];
+          for (const m of matched) {
+            if (m.invoice_id !== inv.invoice_id) candidateMap.set(m.invoice_id, m);
+          }
+        }
+
+        mergeCandidates = Array.from(candidateMap.values()).map(other => ({
+          invoice_id: other.invoice_id,
+          basket_no: other.basket_no || other.invoice_id,
+          live_id: other.live_id,
+          total_amount: other.total_amount || 0,
+          items_count: Array.isArray(other.items)
+            ? other.items.reduce((s, it) => s + (it?.quantity || 1), 0)
+            : 0,
+          created_at: other.created_at || '',
+          status: other.status || 'Pending',
+          staged_by: other.staged_by
+        }));
+      }
+
+      return {
+        ...inv,
+        is_locked: isLocked,
+        locked_by: lock?.packer_name || null,
+        merge_candidates: mergeCandidates
+      };
+    });
+
+    return res.json({
+      changed: true,
+      revision: currentRev,
+      boot_id: SERVER_BOOT_ID,
+      live_id: liveId,
+      data: result
+    });
+  } catch (err: any) {
+    console.error('[GET /api/invoices] Error:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to load invoices' });
+  }
 });
 
 // POST /api/invoices/merge_baskets - Consolidate cross-live multi-baskets into one primary delivery parcel
@@ -5156,15 +5179,7 @@ pause
 // GET /api/db/backup - Download raw SQLite pos.db file
 router.get('/db/backup', async (_req: Request, res: Response) => {
   try {
-    await persistToSqlite({
-      activeLiveId,
-      settings,
-      products,
-      invoices,
-      customers,
-      packerLogs,
-      activeFacebookPage
-    });
+    await saveDatabaseToDisk(true);
     const buffer = getSqliteDatabaseBuffer();
     if (!buffer) {
       return res.status(404).send('SQLite database not initialized yet.');
@@ -5175,6 +5190,71 @@ router.get('/db/backup', async (_req: Request, res: Response) => {
     res.send(buffer);
   } catch (err: any) {
     res.status(500).send('Error downloading SQLite database: ' + err.message);
+  }
+});
+
+// POST /api/db/restore - Restore SQLite pos.db from uploaded .db binary (base64)
+router.post('/db/restore', async (req: Request, res: Response) => {
+  try {
+    const { dbBase64, adminPin } = req.body || {};
+    const expectedPin = String((settings as any).admin_pin || '1688').trim();
+    const suppliedPin = String(adminPin || '').trim();
+
+    const expectedHash = crypto.createHash('sha256').update(expectedPin).digest();
+    const suppliedHash = crypto.createHash('sha256').update(suppliedPin).digest();
+    if (!suppliedPin || !crypto.timingSafeEqual(expectedHash, suppliedHash)) {
+      return res.status(401).json({
+        success: false,
+        error: 'លេខកូដ Admin PIN មិនត្រឹមត្រូវទេ!'
+      });
+    }
+
+    if (typeof dbBase64 !== 'string' || !dbBase64.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: 'សូមជ្រើសរើសឯកសារ .db ដែលត្រូវ Restore'
+      });
+    }
+
+    const stripped = dbBase64.replace(/^data:[^;]*;base64,/i, '').replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+      return res.status(400).json({
+        success: false,
+        error: 'ទម្រង់ទិន្នន័យឯកសារ .db មិនត្រឹមត្រូវទេ'
+      });
+    }
+
+    const buffer = Buffer.from(stripped, 'base64');
+    const restored = await restoreSqliteBackupBuffer(buffer);
+
+    broadcastSSE('db:restored', {
+      revision: restored.revision,
+      activeLiveId: restored.activeLiveId,
+      counts: restored.counts
+    });
+
+    return res.json({
+      success: true,
+      activeLiveId: restored.activeLiveId,
+      revision: restored.revision,
+      counts: restored.counts,
+      message: `បាន Restore ទិន្នន័យ pos.db ជោគជ័យ! (${restored.counts.invoices} កន្ត្រក, ${restored.counts.products} មុខទំនិញ, ${restored.counts.customers} អតិថិជន)`
+    });
+  } catch (err: any) {
+    const msg = typeof err?.message === 'string' && err.message
+      ? err.message
+      : 'បរាជ័យក្នុងការ Restore ឯកសារ .db';
+    const isValidationErr =
+      msg.includes('SQLite') ||
+      msg.includes('pos.db') ||
+      msg.includes('.db') ||
+      msg.includes('POS') ||
+      msg.includes('database disk image') ||
+      msg.includes('file is not a database');
+    return res.status(isValidationErr ? 400 : 500).json({
+      success: false,
+      error: isValidationErr ? msg : 'បរាជ័យក្នុងការ Restore ឯកសារ .db'
+    });
   }
 });
 

@@ -20,6 +20,7 @@ interface DatabaseModalProps {
   packerName?: string;
   onChangePackerName?: (newName: string) => void;
   userRole?: 'admin' | 'staff';
+  onDataRestored?: (activeLiveId?: string) => void;
 }
 
 interface DateHistoryItem {
@@ -50,13 +51,18 @@ export function DatabaseModal({
   onShowToast,
   packerName = '',
   onChangePackerName,
-  userRole = 'staff'
+  userRole = 'staff',
+  onDataRestored
 }: DatabaseModalProps) {
   const [activeTab, setActiveTab] = useState<'leaderboard' | 'profile' | 'khqr' | 'db'>('leaderboard');
   const [stats, setStats] = useState<DbStats | null>(null);
   const [dates, setDates] = useState<DateHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<{ file: File; name: string; sizeBytes: number } | null>(null);
+  const [restorePin, setRestorePin] = useState('');
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   // Leaderboard & Packer History State
   const [leaderboard, setLeaderboard] = useState<any[]>([]);
@@ -71,6 +77,7 @@ export function DatabaseModal({
   const [isEditingManual, setIsEditingManual] = useState(false);
   const [manualForm, setManualForm] = useState<KHQRConfig>(() => getKHQRConfig());
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dbFileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchDbInfo = async () => {
     setLoading(true);
@@ -156,6 +163,9 @@ export function DatabaseModal({
       fetchPackerData();
       loadKhqrFromServer();
       setUploadSuccessMsg(null);
+      setPendingRestoreFile(null);
+      setRestorePin('');
+      setRestoreError(null);
     }
   }, [isOpen, packerName]);
 
@@ -163,6 +173,92 @@ export function DatabaseModal({
     setDownloading(true);
     window.location.href = '/api/db/backup';
     setTimeout(() => setDownloading(false), 2000);
+  };
+
+  const handleSelectDbFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const lowerName = file.name.toLowerCase();
+    const validExt = lowerName.endsWith('.db') || lowerName.endsWith('.sqlite') || lowerName.endsWith('.sqlite3');
+    if (!validExt) {
+      if (onShowToast) onShowToast('សូមជ្រើសរើសឯកសារ .db ឬ .sqlite ប៉ុណ្ណោះ', 'error');
+      return;
+    }
+    if (file.size < 100) {
+      if (onShowToast) onShowToast('ឯកសារ .db នេះទទេ ឬខូចហើយ', 'error');
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      if (onShowToast) onShowToast('ឯកសារ .db ធំពេក (អតិបរមា 25MB)', 'error');
+      return;
+    }
+
+    playPureTone(520, 0.04);
+    setPendingRestoreFile({ file, name: file.name, sizeBytes: file.size });
+    setRestorePin('');
+    setRestoreError(null);
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('មិនអាចអានឯកសារ .db បានទេ'));
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestoreFile || restoring) return;
+    if (!restorePin.trim()) {
+      setRestoreError('សូមបញ្ចូលលេខកូដ Admin PIN ដើម្បីបញ្ជាក់ Restore');
+      return;
+    }
+
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      const dbBase64 = await readFileAsBase64(pendingRestoreFile.file);
+      const res = await fetch('/api/db/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dbBase64,
+          adminPin: restorePin.trim()
+        })
+      });
+      const data = await safeResponseJson(res);
+      if (!res.ok || !data?.success) {
+        const errMsg = data?.error || 'បរាជ័យក្នុងការ Restore ឯកសារ .db';
+        setRestoreError(errMsg);
+        if (onShowToast) onShowToast(errMsg, 'error');
+        return;
+      }
+
+      playSuccessFanfare();
+      setPendingRestoreFile(null);
+      setRestorePin('');
+      setRestoreError(null);
+      if (onShowToast) {
+        onShowToast(data.message || '✅ បាន Restore ទិន្នន័យ pos.db ជោគជ័យ!', 'success');
+      }
+      await Promise.all([fetchDbInfo(), fetchPackerData()]);
+      if (onDataRestored) {
+        onDataRestored(data.activeLiveId);
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'មានបញ្ហាក្នុងការបញ្ជូនឯកសារ .db ទៅ Server';
+      setRestoreError(errMsg);
+      if (onShowToast) onShowToast(errMsg, 'error');
+    } finally {
+      setRestoring(false);
+    }
   };
 
   // Handle uploaded real KHQR screenshot
@@ -266,13 +362,20 @@ export function DatabaseModal({
   return (
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-4 animate-fadeIn">
       <div className="bg-[#0B132B] border border-cyan-500/40 w-full max-w-xl rounded-3xl shadow-[0_15px_50px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col max-h-[92vh]">
-        {/* Hidden File Input */}
+        {/* Hidden File Inputs */}
         <input
           ref={fileInputRef}
           type="file"
           accept="image/*"
           className="hidden"
           onChange={handleFileChange}
+        />
+        <input
+          ref={dbFileInputRef}
+          type="file"
+          accept=".db,.sqlite,.sqlite3"
+          className="hidden"
+          onChange={handleSelectDbFile}
         />
 
         {/* Modal Header */}
@@ -717,17 +820,106 @@ export function DatabaseModal({
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-slate-800 flex justify-between items-center">
-                  <span className="text-[11px] text-slate-400">ទាញយក Backup ឯកសារ Database SQLite ៖</span>
-                  <button
-                    onClick={handleDownloadBackup}
-                    disabled={downloading}
-                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs active:scale-95 transition-all cursor-pointer flex items-center gap-1.5"
-                  >
-                    <span>💾</span>
-                    <span>{downloading ? 'កំពុងទាញ...' : 'Download pos.db'}</span>
-                  </button>
+                <div className="pt-2 border-t border-slate-800 flex flex-wrap justify-between items-center gap-2">
+                  <span className="text-[11px] text-slate-400">ទាញយក ឬ Restore ឯកសារ Database SQLite (.db) ៖</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => dbFileInputRef.current?.click()}
+                      disabled={restoring || downloading}
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs active:scale-95 transition-all cursor-pointer flex items-center gap-1.5"
+                    >
+                      <span>📤</span>
+                      <span>{restoring ? 'កំពុង Restore...' : 'Restore'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadBackup}
+                      disabled={downloading || restoring}
+                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs active:scale-95 transition-all cursor-pointer flex items-center gap-1.5"
+                    >
+                      <span>💾</span>
+                      <span>{downloading ? 'កំពុងទាញ...' : 'Download pos.db'}</span>
+                    </button>
+                  </div>
                 </div>
+
+                {pendingRestoreFile && (
+                  <div className="mt-2 p-3 bg-amber-950/40 border border-amber-500/40 rounded-xl space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                          <span>⚠️</span>
+                          <span>បញ្ជាក់ការ Restore Database (.db)</span>
+                        </p>
+                        <p className="text-[11px] text-slate-300 mt-0.5 font-mono">
+                          {pendingRestoreFile.name} ({(pendingRestoreFile.sizeBytes / 1024).toFixed(1)} KB)
+                        </p>
+                        <p className="text-[11px] text-amber-200/80 mt-0.5">
+                          ទិន្នន័យបច្ចុប្បន្នទាំងអស់ (កន្ត្រក, ស្តុក, អតិថិជន) នឹងត្រូវជំនួសដោយឯកសារនេះ។
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingRestoreFile(null);
+                          setRestorePin('');
+                          setRestoreError(null);
+                        }}
+                        disabled={restoring}
+                        className="text-slate-400 hover:text-white text-xs px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        value={restorePin}
+                        onChange={e => {
+                          setRestorePin(e.target.value);
+                          if (restoreError) setRestoreError(null);
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') handleConfirmRestore();
+                        }}
+                        disabled={restoring}
+                        placeholder="បញ្ចូល Admin PIN ដើម្បីបញ្ជាក់"
+                        className="flex-1 bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleConfirmRestore}
+                          disabled={restoring}
+                          className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-black rounded-xl text-xs active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+                        >
+                          {restoring ? 'កំពុងដំណើរការ...' : '✅ បញ្ជាក់ Restore'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingRestoreFile(null);
+                            setRestorePin('');
+                            setRestoreError(null);
+                          }}
+                          disabled={restoring}
+                          className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs cursor-pointer"
+                        >
+                          បោះបង់
+                        </button>
+                      </div>
+                    </div>
+
+                    {restoreError && (
+                      <p className="text-[11px] text-rose-400 font-bold bg-rose-950/60 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                        ❌ {restoreError}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Historical Dates List for Verification */}

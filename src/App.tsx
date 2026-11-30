@@ -51,6 +51,10 @@ export default function App() {
 
   // Application Data States
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const invoicesRef = useRef<Invoice[]>([]);
+  useEffect(() => {
+    invoicesRef.current = invoices;
+  }, [invoices]);
   const [products, setProducts] = useState<Product[]>([]);
   const [liveSessions, setLiveSessions] = useState<{
     live_id: string;
@@ -70,6 +74,9 @@ export default function App() {
   const [activePage, setActivePage] = useState<FacebookPage | null>(null);
   const [currentRevision, setCurrentRevision] = useState<number>(0);
   const currentRevisionRef = useRef<number>(0);
+  const lastFetchedLiveIdRef = useRef<string>('');
+  const serverBootIdRef = useRef<string>('');
+  const emptyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMutationsRef = useRef<Map<number, {
     timestamp: number;
     minRevision?: number;
@@ -216,6 +223,7 @@ export default function App() {
               localStorage.setItem('selectedLiveId', targetLive);
               setCurrentRevision(0);
               currentRevisionRef.current = 0;
+              lastFetchedLiveIdRef.current = '';
               if (data.invoice) {
                 setInvoices([data.invoice]);
               }
@@ -757,8 +765,15 @@ export default function App() {
 
   // Sync single updated invoice directly without full refetch & update server revision
   const handleUpdateInvoice = useCallback((updatedInv: Invoice, serverRev?: number) => {
+    const invLive = updatedInv.live_id || '';
+    const activeLive = selectedLiveIdRef.current || '';
+    const norm = (s: string) => (s.includes('_') && !s.startsWith('LIVE_') ? s.split('_').pop() || s : s);
+    if (invLive && activeLive && activeLive !== 'ALL' && invLive !== activeLive && norm(invLive) !== norm(activeLive)) {
+      return;
+    }
+
     const rev = typeof serverRev === 'number' ? serverRev : currentRevisionRef.current;
-    if (rev > currentRevisionRef.current) {
+    if (invoicesRef.current.length > 0 && rev > currentRevisionRef.current) {
       currentRevisionRef.current = rev;
       setCurrentRevision(rev);
     }
@@ -925,36 +940,76 @@ export default function App() {
     }
     const reqId = ++fetchRequestIdRef.current;
     isFetchingInvoicesRef.current = true;
+    const targetLive = overrideLiveId !== undefined ? overrideLiveId : selectedLiveIdRef.current;
+    const needsFullFetch =
+      invoicesRef.current.length === 0 ||
+      targetLive !== lastFetchedLiveIdRef.current;
+
+    const scheduleEmptyRetry = () => {
+      if (invoicesRef.current.length === 0 && !emptyRetryTimerRef.current) {
+        emptyRetryTimerRef.current = setTimeout(() => {
+          emptyRetryTimerRef.current = null;
+          if (invoicesRef.current.length === 0) {
+            fetchInvoices(selectedLiveIdRef.current, 0);
+          }
+        }, 2500);
+      }
+    };
 
     try {
-      const targetLive = overrideLiveId !== undefined ? overrideLiveId : selectedLiveIdRef.current;
-      const targetRev = overrideRev !== undefined ? overrideRev : currentRevisionRef.current;
-      const res = await fetch(`/api/invoices?live_id=${encodeURIComponent(targetLive)}&rev=${targetRev}&t=${Date.now()}`, {
-        signal: AbortSignal.timeout(8000)
-      });
+      const targetRev = needsFullFetch
+        ? 0
+        : (overrideRev !== undefined ? overrideRev : currentRevisionRef.current);
+      const res = await fetch(
+        `/api/invoices?live_id=${encodeURIComponent(targetLive)}&rev=${targetRev}&boot_id=${encodeURIComponent(serverBootIdRef.current)}&t=${Date.now()}`,
+        { signal: AbortSignal.timeout(20000) }
+      );
       if (!res.ok) {
         networkFailureCountRef.current += 1;
         if (networkFailureCountRef.current >= 3) {
           setNetworkOnline(false);
         }
+        scheduleEmptyRetry();
         return;
       }
       networkFailureCountRef.current = 0;
       setNetworkOnline(true);
       const json = await safeResponseJson(res);
-      if (!json) return;
+      if (!json) {
+        scheduleEmptyRetry();
+        return;
+      }
 
       // If a newer request was dispatched while this was in flight, discard stale response
       if (reqId !== fetchRequestIdRef.current) {
         return;
       }
 
-      if (json && json.changed === false) {
-        return; // No change
+      const bootChanged = Boolean(json.boot_id && serverBootIdRef.current && json.boot_id !== serverBootIdRef.current);
+      if (json.boot_id) {
+        serverBootIdRef.current = json.boot_id;
       }
 
-      // CRITICAL: Drop any stale poll response that was generated before a client-side mutation!
-      if (typeof json.revision === 'number' && json.revision < currentRevisionRef.current) {
+      if (json && json.changed === false) {
+        // Never accept "changed: false" if client currently has 0 baskets, switched Live, or server restarted!
+        if (invoicesRef.current.length === 0 || targetLive !== lastFetchedLiveIdRef.current || bootChanged) {
+          currentRevisionRef.current = 0;
+          setCurrentRevision(0);
+          isFetchingInvoicesRef.current = false;
+          fetchInvoices(targetLive, 0);
+        }
+        return;
+      }
+
+      // Only drop older poll responses within the SAME server boot & SAME live session when we already have data
+      if (
+        !bootChanged &&
+        targetRev > 0 &&
+        invoicesRef.current.length > 0 &&
+        targetLive === lastFetchedLiveIdRef.current &&
+        typeof json.revision === 'number' &&
+        json.revision < currentRevisionRef.current
+      ) {
         return;
       }
 
@@ -963,9 +1018,10 @@ export default function App() {
         return;
       }
 
-      if (json.data) {
+      if (Array.isArray(json.data)) {
         const now = Date.now();
-        if (typeof json.revision === 'number' && json.revision > currentRevisionRef.current) {
+        lastFetchedLiveIdRef.current = targetLive;
+        if (typeof json.revision === 'number') {
           currentRevisionRef.current = json.revision;
           setCurrentRevision(json.revision);
         }
@@ -1007,8 +1063,11 @@ export default function App() {
       if (networkFailureCountRef.current >= 3) {
         setNetworkOnline(false);
       }
+      scheduleEmptyRetry();
     } finally {
-      isFetchingInvoicesRef.current = false;
+      if (reqId === fetchRequestIdRef.current) {
+        isFetchingInvoicesRef.current = false;
+      }
     }
   };
 
@@ -1070,10 +1129,13 @@ export default function App() {
           chosenId = list[0].live_id;
         }
 
-        if (chosenId && chosenId !== selectedLiveId) {
+        if (chosenId && chosenId !== selectedLiveIdRef.current) {
           selectedLiveIdRef.current = chosenId;
           setSelectedLiveId(chosenId);
           localStorage.setItem('selectedLiveId', chosenId);
+          setCurrentRevision(0);
+          currentRevisionRef.current = 0;
+          lastFetchedLiveIdRef.current = '';
           fetchInvoices(chosenId, 0);
           fetchStock(chosenId);
         }
@@ -1087,6 +1149,7 @@ export default function App() {
     localStorage.setItem('selectedLiveId', id);
     setCurrentRevision(0);
     currentRevisionRef.current = 0;
+    lastFetchedLiveIdRef.current = '';
     setProducts([]); // Clear old session's products immediately
     fetchInvoices(id, 0);
     fetchStock(id);
@@ -1191,6 +1254,7 @@ export default function App() {
           localStorage.setItem('selectedLiveId', targetLive);
           setCurrentRevision(0);
           currentRevisionRef.current = 0;
+          lastFetchedLiveIdRef.current = '';
 
           // Seed the invoice immediately into UI so it displays in 0ms!
           if (data.invoice) {
@@ -1282,7 +1346,7 @@ export default function App() {
 
   // Initial loads and polling
   useEffect(() => {
-    fetchInvoices();
+    fetchInvoices(selectedLiveIdRef.current, 0);
     fetchStock();
     fetchLiveSessions();
     fetchPackerStats();
@@ -1309,6 +1373,10 @@ export default function App() {
         eventSource.addEventListener('basket:locked', (e: MessageEvent) => {
           try {
             const data = JSON.parse(e.data);
+            if (invoicesRef.current.length === 0) {
+              fetchInvoices(selectedLiveIdRef.current, 0);
+              return;
+            }
             if (data.revision && data.revision > currentRevisionRef.current) {
               currentRevisionRef.current = data.revision;
               setCurrentRevision(data.revision);
@@ -1326,6 +1394,10 @@ export default function App() {
         eventSource.addEventListener('basket:unlocked', (e: MessageEvent) => {
           try {
             const data = JSON.parse(e.data);
+            if (invoicesRef.current.length === 0) {
+              fetchInvoices(selectedLiveIdRef.current, 0);
+              return;
+            }
             if (data.revision && data.revision > currentRevisionRef.current) {
               currentRevisionRef.current = data.revision;
               setCurrentRevision(data.revision);
@@ -1343,6 +1415,10 @@ export default function App() {
         eventSource.addEventListener('basket:stage_changed', (e: MessageEvent) => {
           try {
             const data = JSON.parse(e.data);
+            if (invoicesRef.current.length === 0) {
+              fetchInvoices(selectedLiveIdRef.current, 0);
+              return;
+            }
             if (data.revision && data.revision > currentRevisionRef.current) {
               currentRevisionRef.current = data.revision;
               setCurrentRevision(data.revision);
@@ -1383,6 +1459,32 @@ export default function App() {
             const data = JSON.parse(e.data);
             window.dispatchEvent(new CustomEvent('walkie:roster', { detail: data }));
           } catch {}
+        });
+
+        eventSource.addEventListener('db:restored', (e: MessageEvent) => {
+          try {
+            const data = JSON.parse(e.data);
+            pendingMutationsRef.current.clear();
+            if (data.revision && data.revision > currentRevisionRef.current) {
+              currentRevisionRef.current = data.revision;
+              setCurrentRevision(data.revision);
+            }
+            const nextLiveId = data.activeLiveId || undefined;
+            if (nextLiveId) {
+              selectedLiveIdRef.current = nextLiveId;
+              setSelectedLiveId(nextLiveId);
+              localStorage.setItem('selectedLiveId', nextLiveId);
+            }
+            fetchInvoices(nextLiveId, 0);
+            fetchStock(nextLiveId);
+            fetchLiveSessions();
+            fetchPackerStats();
+          } catch {
+            fetchInvoices(undefined, 0);
+            fetchStock();
+            fetchLiveSessions();
+            fetchPackerStats();
+          }
         });
 
         eventSource.onerror = () => {
@@ -1461,6 +1563,10 @@ export default function App() {
 
     return () => {
       clearTimeout(sseReconnectTimer);
+      if (emptyRetryTimerRef.current) {
+        clearTimeout(emptyRetryTimerRef.current);
+        emptyRetryTimerRef.current = null;
+      }
       if (eventSource) {
         eventSource.close();
         eventSource = null;
@@ -2133,6 +2239,7 @@ export default function App() {
                     localStorage.setItem('selectedLiveId', crossLiveMatch.live_id);
                     setCurrentRevision(0);
                     currentRevisionRef.current = 0;
+                    lastFetchedLiveIdRef.current = '';
                     if (crossLiveMatch.invoice) {
                       setInvoices([crossLiveMatch.invoice]);
                     }
@@ -2468,6 +2575,21 @@ export default function App() {
         onSelectDateFilter={selectedDate => {
           setSearchQuery(selectedDate);
           showToast(`📅 បានជ្រើសរើសផ្ទៀងផ្ទាត់កាលបរិច្ឆេទ៖ ${selectedDate}`);
+        }}
+        onDataRestored={restoredLiveId => {
+          pendingMutationsRef.current.clear();
+          if (restoredLiveId) {
+            selectedLiveIdRef.current = restoredLiveId;
+            setSelectedLiveId(restoredLiveId);
+            localStorage.setItem('selectedLiveId', restoredLiveId);
+            fetchInvoices(restoredLiveId, 0);
+            fetchStock(restoredLiveId);
+          } else {
+            fetchInvoices(undefined, 0);
+            fetchStock();
+          }
+          fetchLiveSessions();
+          fetchPackerStats();
         }}
         onShowToast={showToast}
       />
